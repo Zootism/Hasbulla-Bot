@@ -23,7 +23,19 @@ const commands = [
       },
       {
         name: 'image',
-        description: 'Optional screenshot to scan player usernames',
+        description: 'Optional screenshot #1 to scan player usernames',
+        type: 11, // ATTACHMENT
+        required: false
+      },
+      {
+        name: 'image2',
+        description: 'Optional screenshot #2 to scan additional player usernames',
+        type: 11, // ATTACHMENT
+        required: false
+      },
+      {
+        name: 'image3',
+        description: 'Optional screenshot #3 to scan additional player usernames',
         type: 11, // ATTACHMENT
         required: false
       }
