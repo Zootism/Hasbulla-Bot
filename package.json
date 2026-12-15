@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "dependencies": {
+    "@vercel/functions": "^4.0.1",
     "discord-interactions": "^4.1.0",
     "dotenv": "^16.6.1"
   }
