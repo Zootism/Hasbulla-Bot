@@ -1,0 +1,9 @@
+{
+  "name": "the-pond-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "discord-interactions": "^4.1.0",
+    "dotenv": "^16.6.1"
+  }
+}
