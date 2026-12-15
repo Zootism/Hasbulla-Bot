@@ -13,6 +13,33 @@ function normalizeAccount(val) {
   return String(val || 'cash').toLowerCase() === 'bank' ? 'bank' : 'cash';
 }
 
+function parseCsvSet(envValue) {
+  return new Set(
+    String(envValue || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+function isAuthorizedPayer(interaction) {
+  const allowedUsers = parseCsvSet(process.env.PAYOUT_ALLOWED_USER_IDS);
+  const allowedRoles = parseCsvSet(process.env.PAYOUT_ALLOWED_ROLE_IDS);
+
+  if (allowedUsers.size === 0 && allowedRoles.size === 0) {
+    return true;
+  }
+
+  const userId = interaction.member?.user?.id || interaction.user?.id || '';
+  const memberRoles = Array.isArray(interaction.member?.roles) ? interaction.member.roles : [];
+
+  if (userId && allowedUsers.has(userId)) {
+    return true;
+  }
+
+  return memberRoles.some((roleId) => allowedRoles.has(roleId));
+}
+
 async function readRawBody(req) {
   const chunks = [];
   for await (const chunk of req) {
@@ -32,6 +59,23 @@ function parseIdsFromField(embed, fieldNamePrefix) {
   if (!field?.value || field.value === '*None selected*') return [];
   const firstLine = field.value.split('\n')[0] || '';
   return [...firstLine.matchAll(/<@(\d+)>/g)].map((m) => m[1]);
+}
+
+function calculateSplit(silver, fullCount, halfCount) {
+  const safeSilver = Math.max(0, Math.floor(Number(silver) || 0));
+  const totalShares = fullCount * 1.0 + halfCount * 0.5;
+  const fullShare = totalShares > 0 ? Math.floor(safeSilver / totalShares) : 0;
+  const halfShare = totalShares > 0 ? Math.floor(fullShare * 0.5) : 0;
+  const distributed = fullCount * fullShare + halfCount * halfShare;
+  const remainder = totalShares > 0 ? Math.max(0, safeSilver - distributed) : safeSilver;
+
+  return {
+    silver: safeSilver,
+    totalShares,
+    fullShare,
+    halfShare,
+    remainder
+  };
 }
 
 async function acquirePayoutLock(messageId) {
@@ -59,10 +103,18 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
   const { disabled = false, statusNote = '' } = options;
   const cleanAccount = normalizeAccount(account);
   const { full, half } = dedupeLists(rawFull, rawHalf);
-  const totalShares = full.length * 1.0 + half.length * 0.5;
-  const fullShare = totalShares > 0 ? Math.floor(silver / totalShares) : 0;
-  const halfShare = totalShares > 0 ? Math.floor(fullShare * 0.5) : 0;
-  const baseId = `${silver}|${cleanAccount}`;
+  const split = calculateSplit(silver, full.length, half.length);
+  const baseId = `${split.silver}|${cleanAccount}`;
+
+  const remainderMode = (process.env.PAYOUT_REMAINDER_MODE || 'keep').toLowerCase();
+  const remainderHint =
+    split.remainder > 0
+      ? remainderMode === 'payer'
+        ? ` (+${split.remainder.toLocaleString()} to payer)`
+        : remainderMode === 'guild_bank' && process.env.PAYOUT_GUILD_BANK_USER_ID?.trim()
+          ? ` (+${split.remainder.toLocaleString()} to guild bank)`
+          : ''
+      : '';
 
   const safeNote = statusNote.length > 1900 ? `${statusNote.slice(0, 1897)}...` : statusNote;
 
@@ -74,22 +126,27 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
         title: '💰 Guild Payout Calculator',
         color: 0xf1c40f,
         fields: [
-          { name: 'Total Loot', value: `**${silver.toLocaleString()}** silver`, inline: true },
+          { name: 'Total Loot', value: `**${split.silver.toLocaleString()}** silver`, inline: true },
           { name: 'Destination', value: `**${cleanAccount.toUpperCase()}**`, inline: true },
-          { name: 'Total Shares', value: `**${totalShares}**`, inline: true },
+          { name: 'Total Shares', value: `**${split.totalShares}**`, inline: true },
           {
             name: `100% Split (${full.length} players)`,
             value:
               full.length > 0
-                ? `${full.map((id) => `<@${id}>`).join(', ')}\n→ **${fullShare.toLocaleString()}** silver each`
+                ? `${full.map((id) => `<@${id}>`).join(', ')}\n→ **${split.fullShare.toLocaleString()}** silver each`
                 : '*None selected*'
           },
           {
             name: `50% Split (${half.length} players)`,
             value:
               half.length > 0
-                ? `${half.map((id) => `<@${id}>`).join(', ')}\n→ **${halfShare.toLocaleString()}** silver each`
+                ? `${half.map((id) => `<@${id}>`).join(', ')}\n→ **${split.halfShare.toLocaleString()}** silver each`
                 : '*None selected*'
+          },
+          {
+            name: 'Remainder',
+            value: `**${split.remainder.toLocaleString()}** silver${remainderHint}`,
+            inline: true
           }
         ]
       }
@@ -129,14 +186,14 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
             style: 3,
             label: disabled ? 'Processing...' : 'Send Payouts',
             custom_id: `confirm|${baseId}`,
-            disabled: disabled || totalShares === 0 || silver <= 0
+            disabled: disabled || split.totalShares === 0 || split.silver <= 0
           },
           {
             type: 2,
             style: 2,
             label: 'Clear',
             custom_id: `clear|${baseId}`,
-            disabled: disabled || totalShares === 0
+            disabled: disabled || split.totalShares === 0
           },
           {
             type: 2,
@@ -171,12 +228,7 @@ function parseJsonStringArray(rawText) {
   return Array.isArray(parsed) ? parsed.map((n) => String(n).trim()).filter(Boolean) : [];
 }
 
-async function extractUsernamesFromImage(attachment) {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('Missing GEMINI_API_KEY environment variable');
-  }
-
+async function extractUsernamesFromSingleImage(attachment, apiKey) {
   const imgRes = await fetch(attachment.url);
   if (!imgRes.ok) {
     throw new Error(`Failed to download image (${imgRes.status})`);
@@ -244,6 +296,36 @@ async function extractUsernamesFromImage(attachment) {
   throw new Error(lastError);
 }
 
+async function extractUsernamesFromImages(attachments) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Missing GEMINI_API_KEY environment variable');
+  }
+
+  const allNames = [];
+  for (const attachment of attachments) {
+    const names = await extractUsernamesFromSingleImage(attachment, apiKey);
+    allNames.push(...names);
+  }
+
+  const seen = new Set();
+  const deduped = [];
+  for (const name of allNames) {
+    const key = name.toLowerCase().trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(name.trim());
+  }
+
+  return deduped;
+}
+
+function normalizeForFuzzyMatch(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 async function fetchGuildMembers(guildId, discordToken) {
   const members = [];
   let after = '0';
@@ -274,23 +356,53 @@ async function matchNamesToGuildMembers(scannedNames, guildId, discordToken) {
   const matchedIds = [];
   const unmatchedNames = [];
 
-  for (const rawName of scannedNames) {
-    const target = rawName.toLowerCase().replace(/^@/, '').trim();
-    if (!target) continue;
-
-    const match = members.find((m) => {
+  const memberProfiles = members
+    .filter((m) => m?.user?.id)
+    .map((m) => {
       const u = m.user || {};
-      const candidates = [m.nick, u.global_name, u.username]
+      const rawCandidates = [m.nick, u.global_name, u.username]
         .filter(Boolean)
         .map((s) => String(s).toLowerCase().trim());
-      return candidates.includes(target);
+      const normCandidates = rawCandidates.map(normalizeForFuzzyMatch).filter(Boolean);
+      return {
+        id: m.user.id,
+        rawCandidates,
+        normCandidates
+      };
     });
 
-    if (match?.user?.id) {
-      matchedIds.push(match.user.id);
-    } else {
-      unmatchedNames.push(rawName);
+  for (const rawName of scannedNames) {
+    const targetLower = rawName.toLowerCase().replace(/^@/, '').trim();
+    const targetNorm = normalizeForFuzzyMatch(targetLower);
+    if (!targetLower && !targetNorm) continue;
+
+    const exactMatch = memberProfiles.find((p) => p.rawCandidates.includes(targetLower));
+    if (exactMatch) {
+      matchedIds.push(exactMatch.id);
+      continue;
     }
+
+    if (targetNorm.length >= 2) {
+      const normMatches = memberProfiles.filter((p) => p.normCandidates.includes(targetNorm));
+      if (normMatches.length === 1) {
+        matchedIds.push(normMatches[0].id);
+        continue;
+      }
+
+      if (targetNorm.length >= 4) {
+        const partialMatches = memberProfiles.filter((p) =>
+          p.normCandidates.some(
+            (c) => c.length >= 4 && (c.includes(targetNorm) || targetNorm.includes(c))
+          )
+        );
+        if (partialMatches.length === 1) {
+          matchedIds.push(partialMatches[0].id);
+          continue;
+        }
+      }
+    }
+
+    unmatchedNames.push(rawName);
   }
 
   return {
@@ -305,7 +417,7 @@ async function handleImagePayoutCommand({
   guildId,
   silver,
   account,
-  attachment
+  attachments
 }) {
   try {
     const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
@@ -313,17 +425,18 @@ async function handleImagePayoutCommand({
       throw new Error('Missing DISCORD_TOKEN');
     }
 
-    const scannedNames = await extractUsernamesFromImage(attachment);
+    const scannedNames = await extractUsernamesFromImages(attachments);
     const { matchedIds, unmatchedNames } = await matchNamesToGuildMembers(
       scannedNames,
       guildId,
       discordToken
     );
 
+    const imgLabel = attachments.length > 1 ? ` across **${attachments.length}** images` : '';
     const statusNote =
       unmatchedNames.length > 0
-        ? `📷 Scanned **${scannedNames.length}** names, matched **${matchedIds.length}**. Couldn't match: *${unmatchedNames.join(', ')}*`
-        : `📷 Scanned **${scannedNames.length}** names and matched **${matchedIds.length}** members to 100% split.`;
+        ? `📷 Scanned **${scannedNames.length}** unique names${imgLabel}, matched **${matchedIds.length}**. Couldn't match: *${unmatchedNames.join(', ')}*`
+        : `📷 Scanned **${scannedNames.length}** unique names${imgLabel} and matched **${matchedIds.length}** members to 100% split.`;
 
     await editOriginalResponse(
       appId,
@@ -343,8 +456,9 @@ async function handleImagePayoutCommand({
   }
 }
 
-function buildResultEmbeds(silver, payerId, results) {
-  const header = `**Total Pool:** ${silver.toLocaleString()} silver\n**Paid By:** <@${payerId}>\n\n`;
+function buildResultEmbeds(silver, payerId, remainder, results) {
+  const remainderLine = remainder > 0 ? `\n**Remainder Leftover:** ${remainder.toLocaleString()} silver` : '';
+  const header = `**Total Pool:** ${silver.toLocaleString()} silver${remainderLine}\n**Paid By:** <@${payerId}>\n\n`;
   const chunks = [];
   let current = header;
 
@@ -394,9 +508,9 @@ async function runPayouts({
     }
 
     const { full, half } = dedupeLists(rawFull, rawHalf);
-    const totalShares = full.length * 1.0 + half.length * 0.5;
+    const split = calculateSplit(silver, full.length, half.length);
 
-    if (silver <= 0 || totalShares <= 0) {
+    if (split.silver <= 0 || split.totalShares <= 0) {
       await editOriginalResponse(appId, interactionToken, {
         content: '❌ Invalid silver amount or no members selected.',
         embeds: [],
@@ -405,16 +519,40 @@ async function runPayouts({
       return;
     }
 
-    const fullShare = Math.floor(silver / totalShares);
-    const halfShare = Math.floor(fullShare * 0.5);
-
     const payouts = [
-      ...full.map((id) => ({ id, amount: fullShare, pct: '100%' })),
-      ...half.map((id) => ({ id, amount: halfShare, pct: '50%' }))
+      ...full.map((id) => ({ id, amount: split.fullShare, pct: '100%' })),
+      ...half.map((id) => ({ id, amount: split.halfShare, pct: '50%' }))
     ];
+
+    const remainderMode = (process.env.PAYOUT_REMAINDER_MODE || 'keep').toLowerCase();
+    const guildBankUserId = process.env.PAYOUT_GUILD_BANK_USER_ID?.trim() || '';
+    let remainderRecipientId = '';
+
+    if (split.remainder > 0) {
+      if (remainderMode === 'payer' && payerId && payerId !== 'Unknown') {
+        remainderRecipientId = payerId;
+      } else if (remainderMode === 'guild_bank' && guildBankUserId) {
+        remainderRecipientId = guildBankUserId;
+      }
+    }
+
+    if (remainderRecipientId) {
+      const existing = payouts.find((p) => p.id === remainderRecipientId);
+      if (existing) {
+        existing.amount += split.remainder;
+        existing.pct = `${existing.pct} + rem`;
+      } else {
+        payouts.push({
+          id: remainderRecipientId,
+          amount: split.remainder,
+          pct: 'Remainder'
+        });
+      }
+    }
 
     const ubToken = process.env.UNBELIEVABOAT_TOKEN?.trim() || '';
     const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
+    const logChannelId = process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
     const results = [];
 
     async function paySingle(p, attempt = 0) {
@@ -470,7 +608,7 @@ async function runPayouts({
       }
     }
 
-    await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+    await fetch(`https://discord.com/api/v10/channels/${logChannelId}/messages`, {
       method: 'POST',
       headers: {
         Authorization: `Bot ${discordToken}`,
@@ -478,12 +616,17 @@ async function runPayouts({
       },
       body: JSON.stringify({
         content: '✅ **Payout complete!**',
-        embeds: buildResultEmbeds(silver, payerId, results)
+        embeds: buildResultEmbeds(split.silver, payerId, remainderRecipientId ? 0 : split.remainder, results)
       })
     });
 
+    const doneNote =
+      logChannelId && logChannelId !== channelId
+        ? `✅ Payout complete! Logged in <#${logChannelId}>.`
+        : '✅ Payout complete!';
+
     await editOriginalResponse(appId, interactionToken, {
-      content: '✅ Payout complete!',
+      content: doneNote,
       embeds: [],
       components: []
     });
@@ -526,13 +669,28 @@ export default async function handler(req, res) {
     }
 
     if (interaction.type === InteractionType.APPLICATION_COMMAND && interaction.data?.name === 'payout') {
+      if (!isAuthorizedPayer(interaction)) {
+        return res.status(200).json({
+          type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            flags: 64,
+            content: '❌ You do not have permission to use `/payout`.'
+          }
+        });
+      }
+
       const options = interaction.data.options || [];
       const silver = Number(options.find((o) => o.name === 'silver')?.value || 0);
       const account = normalizeAccount(options.find((o) => o.name === 'account')?.value);
-      const attachmentId = options.find((o) => o.name === 'image')?.value;
-      const attachment = attachmentId ? interaction.data?.resolved?.attachments?.[attachmentId] : null;
 
-      if (!attachment) {
+      const resolvedAttachments = interaction.data?.resolved?.attachments || {};
+      const attachments = ['image', 'image2', 'image3']
+        .map((optName) => options.find((o) => o.name === optName)?.value)
+        .filter(Boolean)
+        .map((id) => resolvedAttachments[id])
+        .filter(Boolean);
+
+      if (attachments.length === 0) {
         return res.status(200).json({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
           data: buildPayload(silver, account, [], [])
@@ -546,7 +704,7 @@ export default async function handler(req, res) {
           guildId: interaction.guild_id,
           silver,
           account,
-          attachment
+          attachments
         })
       );
 
@@ -557,6 +715,16 @@ export default async function handler(req, res) {
     }
 
     if (interaction.type === InteractionType.MESSAGE_COMPONENT) {
+      if (!isAuthorizedPayer(interaction)) {
+        return res.status(200).json({
+          type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            flags: 64,
+            content: '❌ You do not have permission to interact with payout controls.'
+          }
+        });
+      }
+
       const customId = interaction.data?.custom_id || '';
       const messageId = interaction.message?.id || '';
 
