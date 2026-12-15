@@ -9,6 +9,10 @@ export const config = {
 
 const inFlightMessages = new Set();
 
+function normalizeAccount(val) {
+  return String(val || 'cash').toLowerCase() === 'bank' ? 'bank' : 'cash';
+}
+
 async function readRawBody(req) {
   const chunks = [];
   for await (const chunk of req) {
@@ -51,22 +55,27 @@ async function acquirePayoutLock(messageId) {
   return data?.result === 'OK';
 }
 
-function buildPayload(silver, account, rawFull, rawHalf, disabled = false) {
+function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
+  const { disabled = false, statusNote = '' } = options;
+  const cleanAccount = normalizeAccount(account);
   const { full, half } = dedupeLists(rawFull, rawHalf);
   const totalShares = full.length * 1.0 + half.length * 0.5;
   const fullShare = totalShares > 0 ? Math.floor(silver / totalShares) : 0;
   const halfShare = totalShares > 0 ? Math.floor(fullShare * 0.5) : 0;
-  const baseId = `${silver}|${account}`;
+  const baseId = `${silver}|${cleanAccount}`;
+
+  const safeNote = statusNote.length > 1900 ? `${statusNote.slice(0, 1897)}...` : statusNote;
 
   return {
     flags: 64,
+    content: safeNote || undefined,
     embeds: [
       {
         title: '💰 Guild Payout Calculator',
         color: 0xf1c40f,
         fields: [
           { name: 'Total Loot', value: `**${silver.toLocaleString()}** silver`, inline: true },
-          { name: 'Destination', value: `**${account.toUpperCase()}**`, inline: true },
+          { name: 'Destination', value: `**${cleanAccount.toUpperCase()}**`, inline: true },
           { name: 'Total Shares', value: `**${totalShares}**`, inline: true },
           {
             name: `100% Split (${full.length} players)`,
@@ -143,11 +152,195 @@ function buildPayload(silver, account, rawFull, rawHalf, disabled = false) {
 }
 
 async function editOriginalResponse(appId, token, payload) {
-  await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+  const res = await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });
+
+  if (!res.ok) {
+    console.error('Failed to edit original response:', res.status, await res.text());
+  }
+}
+
+function parseJsonStringArray(rawText) {
+  const cleaned = String(rawText || '').replace(/```json|```/gi, '').trim();
+  const match = cleaned.match(/\[[\s\S]*\]/);
+  const jsonSlice = match ? match[0] : cleaned;
+  const parsed = JSON.parse(jsonSlice);
+  return Array.isArray(parsed) ? parsed.map((n) => String(n).trim()).filter(Boolean) : [];
+}
+
+async function extractUsernamesFromImage(attachment) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Missing GEMINI_API_KEY environment variable');
+  }
+
+  const imgRes = await fetch(attachment.url);
+  if (!imgRes.ok) {
+    throw new Error(`Failed to download image (${imgRes.status})`);
+  }
+
+  const arrayBuffer = await imgRes.arrayBuffer();
+  const base64Data = Buffer.from(arrayBuffer).toString('base64');
+  const mimeType = attachment.content_type || 'image/png';
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const requestBody = JSON.stringify({
+    contents: [
+      {
+        parts: [
+          {
+            text: 'Extract all player usernames or character names visible in this screenshot. Return ONLY a JSON array of strings, e.g. ["PlayerOne", "PlayerTwo"]. No markdown or extra text.'
+          },
+          {
+            inline_data: {
+              mime_type: mimeType,
+              data: base64Data
+            }
+          }
+        ]
+      }
+    ]
+  });
+
+  const models = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  let lastError = 'Unknown vision API error';
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const geminiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: requestBody
+        }
+      );
+
+      if (geminiRes.ok) {
+        const json = await geminiRes.json();
+        const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+        return parseJsonStringArray(rawText);
+      }
+
+      const errText = await geminiRes.text();
+      lastError = `Vision API error (${geminiRes.status} on ${model}): ${errText}`;
+
+      if ((geminiRes.status === 503 || geminiRes.status === 429) && attempt < 1) {
+        await sleep(1000);
+        continue;
+      }
+
+      if (geminiRes.status === 503 || geminiRes.status === 429 || geminiRes.status === 404) {
+        break;
+      }
+
+      throw new Error(lastError);
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+async function fetchGuildMembers(guildId, discordToken) {
+  const members = [];
+  let after = '0';
+
+  while (true) {
+    const url = `https://discord.com/api/v10/guilds/${guildId}/members?limit=1000&after=${after}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bot ${discordToken}` }
+    });
+
+    if (!res.ok) {
+      throw new Error(`Failed to fetch guild members (${res.status}): ${await res.text()}`);
+    }
+
+    const page = await res.json();
+    if (!Array.isArray(page) || page.length === 0) break;
+
+    members.push(...page);
+    if (page.length < 1000) break;
+    after = page[page.length - 1]?.user?.id || '0';
+  }
+
+  return members;
+}
+
+async function matchNamesToGuildMembers(scannedNames, guildId, discordToken) {
+  const members = await fetchGuildMembers(guildId, discordToken);
+  const matchedIds = [];
+  const unmatchedNames = [];
+
+  for (const rawName of scannedNames) {
+    const target = rawName.toLowerCase().replace(/^@/, '').trim();
+    if (!target) continue;
+
+    const match = members.find((m) => {
+      const u = m.user || {};
+      const candidates = [m.nick, u.global_name, u.username]
+        .filter(Boolean)
+        .map((s) => String(s).toLowerCase().trim());
+      return candidates.includes(target);
+    });
+
+    if (match?.user?.id) {
+      matchedIds.push(match.user.id);
+    } else {
+      unmatchedNames.push(rawName);
+    }
+  }
+
+  return {
+    matchedIds: [...new Set(matchedIds)],
+    unmatchedNames
+  };
+}
+
+async function handleImagePayoutCommand({
+  appId,
+  interactionToken,
+  guildId,
+  silver,
+  account,
+  attachment
+}) {
+  try {
+    const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
+    if (!discordToken) {
+      throw new Error('Missing DISCORD_TOKEN');
+    }
+
+    const scannedNames = await extractUsernamesFromImage(attachment);
+    const { matchedIds, unmatchedNames } = await matchNamesToGuildMembers(
+      scannedNames,
+      guildId,
+      discordToken
+    );
+
+    const statusNote =
+      unmatchedNames.length > 0
+        ? `📷 Scanned **${scannedNames.length}** names, matched **${matchedIds.length}**. Couldn't match: *${unmatchedNames.join(', ')}*`
+        : `📷 Scanned **${scannedNames.length}** names and matched **${matchedIds.length}** members to 100% split.`;
+
+    await editOriginalResponse(
+      appId,
+      interactionToken,
+      buildPayload(silver, account, matchedIds, [], { statusNote })
+    );
+  } catch (err) {
+    console.error('Image scan error:', err);
+    const shortErr = String(err.message || err).slice(0, 200);
+    await editOriginalResponse(
+      appId,
+      interactionToken,
+      buildPayload(silver, account, [], [], {
+        statusNote: `⚠️ Image scan failed (${shortErr}). You can still select members manually below.`
+      })
+    );
+  }
 }
 
 function buildResultEmbeds(silver, payerId, results) {
@@ -187,6 +380,7 @@ async function runPayouts({
   rawHalf
 }) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const cleanAccount = normalizeAccount(account);
 
   try {
     const gotLock = await acquirePayoutLock(messageId);
@@ -233,7 +427,7 @@ async function runPayouts({
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            [account]: p.amount,
+            [cleanAccount]: p.amount,
             reason: `Guild Content Payout (${interactionId})`
           })
         }
@@ -262,7 +456,7 @@ async function runPayouts({
         throw new Error(`HTTP ${ubRes.status}: ${text}`);
       }
 
-      return `✅ <@${p.id}> (${p.pct}): **+${p.amount.toLocaleString()}** (${account})`;
+      return `✅ <@${p.id}> (${p.pct}): **+${p.amount.toLocaleString()}** (${cleanAccount})`;
     }
 
     for (let i = 0; i < payouts.length; i++) {
@@ -334,11 +528,31 @@ export default async function handler(req, res) {
     if (interaction.type === InteractionType.APPLICATION_COMMAND && interaction.data?.name === 'payout') {
       const options = interaction.data.options || [];
       const silver = Number(options.find((o) => o.name === 'silver')?.value || 0);
-      const account = String(options.find((o) => o.name === 'account')?.value || 'cash');
+      const account = normalizeAccount(options.find((o) => o.name === 'account')?.value);
+      const attachmentId = options.find((o) => o.name === 'image')?.value;
+      const attachment = attachmentId ? interaction.data?.resolved?.attachments?.[attachmentId] : null;
+
+      if (!attachment) {
+        return res.status(200).json({
+          type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: buildPayload(silver, account, [], [])
+        });
+      }
+
+      waitUntil(
+        handleImagePayoutCommand({
+          appId: interaction.application_id,
+          interactionToken: interaction.token,
+          guildId: interaction.guild_id,
+          silver,
+          account,
+          attachment
+        })
+      );
 
       return res.status(200).json({
-        type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-        data: buildPayload(silver, account, [], [])
+        type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+        data: { flags: 64 }
       });
     }
 
@@ -353,8 +567,9 @@ export default async function handler(req, res) {
         });
       }
 
-      const [action, silverStr = '0', account = 'cash'] = customId.split('|');
+      const [action, silverStr = '0', rawAccount = 'cash'] = customId.split('|');
       const silver = Number(silverStr) || 0;
+      const account = normalizeAccount(rawAccount);
       const currentEmbed = interaction.message?.embeds?.[0];
 
       let fullUsers = parseIdsFromField(currentEmbed, '100% Split');
