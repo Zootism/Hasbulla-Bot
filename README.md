@@ -1,39 +1,36 @@
-# 💰 Hasbulla Bot
+# Hasbulla-Bot
 
-A serverless Discord slash-command bot built for Vercel that calculates and distributes guild loot payouts via UnbelievaBoat—with optional AI screenshot scanning to automatically detect and match player usernames.
+A serverless Discord guild payout bot built for **Vercel**, **UnbelievaBoat**, **Upstash Redis**, and **Gemini Vision OCR**.
 
-## ✨ Features
-- **`/payout` Slash Command:** Split total loot across **100%** and **50%** shares into either **Cash** or **Bank** accounts.
-- **AI Screenshot Scanner:** Attach a screenshot (`image` option) to automatically extract player usernames via the Gemini API and match them to Discord server members.
-- **Interactive Calculator:** Review pre-matched players, add or adjust members using Discord user select menus, clear selections, or cancel before sending.
-- **Duplicate & Rate-Limit Protection:** Prevents double payouts via Upstash Redis locks and spaces out UnbelievaBoat API calls with automatic `429` retry handling.
+## Features
+- **`/payout` (Cash Only):** Calculate and distribute guild loot splits with **100%** and **50%** share tiers.
+- **Multi-Image Screenshot Scanning:** Attach up to 3 screenshots (`image`, `image2`, `image3`) to extract player names with Gemini OCR, partial-scan rescue, and fuzzy/normalized guild member matching.
+- **Guild Tax & Remainder Routing:** Optional tax deduction before splitting, plus configurable remainder handling (`keep`, `payer`, or `guild_bank`).
+- **`/undo` Command:** Reverse the most recent cash payout via UnbelievaBoat using Upstash Redis history.
+- **Safety & Reliability:** `@payout` role-based access control, cross-instance Redis locking to prevent double payouts, 90-second member caching, UnbelievaBoat `429` retry handling, and dedicated log channel receipts.
 
----
+## Commands
+- `/payout` — `silver` (required), `account` (`Cash` only), `image` / `image2` / `image3` (optional screenshots)
+- `/undo` — Reverses the most recent guild cash payout (requires `@payout`)
 
-## 🛠️ Setup Guide
-
-### 1. Discord Developer Portal
-1. Create an application at the [Discord Developer Portal](https://discord.com/developers/applications) and add a **Bot** user.
-2. Under **Bot → Privileged Gateway Intents**, enable **Server Members Intent** (required so the bot can match scanned usernames to server members).
-3. Copy your **Application ID**, **Public Key**, and **Bot Token**.
-4. Invite the bot to your server with the `bot` and `applications.commands` scopes.
-
-### 2. Environment Variables
-Add the following environment variables in **Vercel** (and in a local `.env` file when registering commands):
-
+## Environment Variables (Vercel Production)
 | Variable | Required | Description |
-| :--- | :---: | :--- |
-| `DISCORD_APPLICATION_ID` | Yes | Your Discord Application ID |
-| `DISCORD_PUBLIC_KEY` | Yes | Your Discord Application Public Key |
-| `DISCORD_TOKEN` | Yes | Your Discord Bot Token |
-| `UNBELIEVABOAT_TOKEN` | Yes | Your UnbelievaBoat API token |
-| `GEMINI_API_KEY` | Yes | Your Google AI Studio (Gemini) API key for screenshot scanning |
-| `DISCORD_GUILD_ID` | Optional | Server ID for instant guild command registration (registers globally if omitted) |
-| `UPSTASH_REDIS_REST_URL` | Optional | Upstash Redis REST URL for cross-request double-payout locking |
-| `UPSTASH_REDIS_REST_TOKEN` | Optional | Upstash Redis REST token |
+| :--- | :--- | :--- |
+| `DISCORD_PUBLIC_KEY` | Yes | Discord app public key for signature verification |
+| `DISCORD_TOKEN` | Yes | Discord bot token for fetching members and posting receipts |
+| `UNBELIEVABOAT_TOKEN` | Yes | UnbelievaBoat API token for cash payouts |
+| `GEMINI_API_KEY` | Yes (for OCR) | Google AI Studio / Gemini API key for screenshot scanning |
+| `UPSTASH_REDIS_REST_URL` | Yes (for locks/undo) | Upstash Redis REST endpoint |
+| `UPSTASH_REDIS_REST_TOKEN` | Yes (for locks/undo) | Upstash Redis REST token |
+| `PAYOUT_ALLOWED_ROLE_IDS` | Recommended | Comma-separated Discord role IDs allowed to run `/payout` and `/undo` |
+| `PAYOUT_ALLOWED_USER_IDS` | Optional | Comma-separated Discord user IDs allowed to run `/payout` and `/undo` |
+| `PAYOUT_LOG_CHANNEL_ID` | Optional | Channel ID where payout & reversal receipts are posted |
+| `PAYOUT_REMAINDER_MODE` | Optional | `keep` (default), `payer`, or `guild_bank` |
+| `PAYOUT_GUILD_BANK_USER_ID` | Optional | User ID that receives remainder silver when mode is `guild_bank` |
+| `PAYOUT_TAX_PERCENT` | Optional | Percentage (`0`–`95`) deducted before splitting shares |
+| `GEMINI_MODELS` | Optional | Comma-separated override list of Gemini vision model IDs |
 
-### 3. Deploy & Register Commands
-1. Deploy this repository to **Vercel** and copy your production URL (e.g., `https://your-project.vercel.app`).
-2. In the **Discord Developer Portal → General Information**, set **Interactions Endpoint URL** to:
+## Local Deployment & Command Registration
+1. Register slash commands (requires `DISCORD_APPLICATION_ID` or `APP_ID`, `DISCORD_TOKEN`, and optional `DISCORD_GUILD_ID` in `.env`):
    ```text
-   [https://your-project.vercel.app/api/interactions](https://your-project.vercel.app/api/interactions)
+   node register.cjs
