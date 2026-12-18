@@ -9,11 +9,57 @@ export const config = {
 
 const memberCache = new Map();
 const MEMBER_CACHE_TTL_MS = 90_000;
-const MAX_MEMBER_CACHE_ENTRIES = 100;
+const MAX_MEMBER_CACHE_GUILDS = 50;
 const BIG_POOL_THRESHOLD = 250_000_000;
 const MAX_SIPHON_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SIPHON_TEXT_CHARS = 2_500_000;
 const SNOWFLAKE_RE = /^\d{17,20}$/;
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 12_000) {
+  const signal = options.signal || AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...options, signal });
+}
+
+function clampStr(str, max) {
+  const s = String(str ?? '');
+  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 3))}...`;
+}
+
+function chunkLines(lines, header = '', maxLen = 3900) {
+  const chunks = [];
+  let current = header;
+  for (const rawLine of lines) {
+    const line = clampStr(rawLine, maxLen - 100);
+    const sep = current === header ? '' : '\n';
+    if (current.length + sep.length + line.length > maxLen && current.length > 0) {
+      chunks.push(current);
+      current = line;
+    } else {
+      current += sep + line;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function capEmbedsTotalChars(embeds, maxTotal = 5800) {
+  const kept = [];
+  let total = 0;
+  for (const embed of embeds) {
+    const size =
+      String(embed.title || '').length +
+      String(embed.description || '').length +
+      String(embed.footer?.text || '').length +
+      (embed.fields || []).reduce(
+        (acc, f) => acc + String(f.name || '').length + String(f.value || '').length,
+        0
+      );
+    if (kept.length > 0 && total + size > maxTotal) break;
+    kept.push(embed);
+    total += size;
+  }
+  return kept;
+}
 
 function normalizeAccount() {
   return 'cash';
@@ -172,18 +218,33 @@ function getRedisConfig() {
   return restUrl && restToken ? { restUrl, restToken } : null;
 }
 
+function requireRedisOrThrow() {
+  const redis = getRedisConfig();
+  if (redis) return redis;
+  if (String(process.env.ALLOW_NO_REDIS || '').toLowerCase() === 'true') {
+    return null;
+  }
+  throw new Error(
+    'Upstash Redis is not configured (set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Vercel).'
+  );
+}
+
 async function redisPipeline(commands) {
   const redis = getRedisConfig();
   if (!redis) return null;
 
-  const res = await fetch(`${redis.restUrl}/pipeline`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${redis.restToken}`,
-      'Content-Type': 'application/json'
+  const res = await fetchWithTimeout(
+    `${redis.restUrl}/pipeline`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${redis.restToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(commands)
     },
-    body: JSON.stringify(commands)
-  });
+    8_000
+  );
 
   if (!res.ok) {
     throw new Error(`Redis pipeline error (${res.status}): ${await res.text()}`);
@@ -270,36 +331,65 @@ async function saveSiphonLogRecord(guildId, record) {
 }
 
 async function postChannelReceipt(channelId, discordToken, body) {
-  const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bot ${discordToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-  return res.ok;
+  const safeBody = {
+    ...body,
+    content: body.content ? clampStr(body.content, 2000) : undefined,
+    embeds: Array.isArray(body.embeds) ? capEmbedsTotalChars(body.embeds) : undefined
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetchWithTimeout(
+      `https://discord.com/api/v10/channels/${channelId}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bot ${discordToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(safeBody)
+      },
+      10_000
+    );
+    if (res.ok) return { ok: true, status: res.status };
+    if (res.status === 429 && attempt === 0) {
+      const retryHeader = Number(res.headers.get('retry-after'));
+      const waitMs = Number.isFinite(retryHeader) && retryHeader > 0 ? Math.min(retryHeader * 1000, 4000) : 1200;
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+    const errText = await res.text().catch(() => '');
+    return { ok: false, status: res.status, errText };
+  }
+  return { ok: false, status: 429, errText: 'Rate limited' };
 }
 
 async function postReceiptWithFallback(preferredChannelId, fallbackChannelId, discordToken, body) {
   const target = preferredChannelId || fallbackChannelId;
-  const ok = await postChannelReceipt(target, discordToken, body);
-  if (ok) return target;
+  const first = await postChannelReceipt(target, discordToken, body);
+  if (first.ok) return target;
 
   if (fallbackChannelId && target !== fallbackChannelId) {
-    const fallbackOk = await postChannelReceipt(fallbackChannelId, discordToken, body);
-    if (fallbackOk) return fallbackChannelId;
+    const second = await postChannelReceipt(fallbackChannelId, discordToken, body);
+    if (second.ok) return fallbackChannelId;
   }
 
-  throw new Error('Failed to post receipt to log and fallback channels');
+  const permHint =
+    first.status === 403
+      ? ' (check bot View Channel / Send Messages / Embed Links permissions)'
+      : '';
+  throw new Error(`Failed to post receipt to log and fallback channels [HTTP ${first.status}]${permHint}`);
 }
 
 async function editOriginalResponse(appId, token, payload) {
-  const res = await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
+  const res = await fetchWithTimeout(
+    `https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    },
+    10_000
+  );
 
   if (!res.ok) {
     console.error('Failed to edit original response:', res.status, await res.text());
@@ -489,7 +579,7 @@ function buildSiphonResultEmbeds(filename, officerId, parsed) {
   }
   if (currentRows.length > 0) blocks.push(currentRows);
 
-  return blocks.slice(0, 10).map((rows, idx) => {
+  const embeds = blocks.slice(0, 10).map((rows, idx) => {
     const embed = {
       title:
         idx === 0
@@ -498,13 +588,13 @@ function buildSiphonResultEmbeds(filename, officerId, parsed) {
       color: parsed.isShortSpan ? 0xe67e22 : 0x1abc9c,
       description: `\`\`\`text\n${headerLine}\n${divider}\n${rows.join('\n')}\n\`\`\``,
       footer: {
-        text: `File: ${safeFilename} • Rows: ${parsed.rowCount} (skipped ${parsed.skippedRows})`
+        text: clampStr(`File: ${safeFilename} • Rows: ${parsed.rowCount} (skipped ${parsed.skippedRows})`, 2000)
       }
     };
 
     if (idx === 0) {
       embed.fields = [
-        { name: 'Window', value: rangeText, inline: false },
+        { name: 'Window', value: clampStr(rangeText, 1024), inline: false },
         { name: 'Total Deposited', value: `**+${parsed.totalDeposit.toLocaleString()}**`, inline: true },
         { name: 'Total Withdrawn', value: `**-${parsed.totalWithdrawal.toLocaleString()}**`, inline: true },
         { name: 'Net Change', value: `**${formatSigned(parsed.totalNet)}**`, inline: true },
@@ -523,6 +613,8 @@ function buildSiphonResultEmbeds(filename, officerId, parsed) {
 
     return embed;
   });
+
+  return capEmbedsTotalChars(embeds);
 }
 
 async function handleSiphonedLogsCommand({
@@ -542,7 +634,7 @@ async function handleSiphonedLogsCommand({
       throw new Error('Log file exceeds 2 MB limit');
     }
 
-    const fileRes = await fetch(attachment.url);
+    const fileRes = await fetchWithTimeout(attachment.url, {}, 15_000);
     if (!fileRes.ok) {
       throw new Error(`Failed to download log file (${fileRes.status})`);
     }
@@ -598,14 +690,14 @@ async function handleSiphonedLogsCommand({
 
     const warningNote = parsed.isShortSpan ? ' ⚠️ Warning: log spans under 7 days.' : '';
     await editOriginalResponse(appId, interactionToken, {
-      content: `⚡ Logged **${parsed.rowCount}** entries from \`${filename}\` in <#${postedToChannel}>.${warningNote}`,
+      content: clampStr(`⚡ Logged **${parsed.rowCount}** entries from \`${filename}\` in <#${postedToChannel}>.${warningNote}`, 2000),
       embeds: [],
       components: []
     });
   } catch (err) {
     console.error('Siphoned log error:', err);
     await editOriginalResponse(appId, interactionToken, {
-      content: `❌ Failed to process siphoned log: ${err.message}`,
+      content: clampStr(`❌ Failed to process siphoned log: ${err.message}`, 2000),
       embeds: [],
       components: []
     });
@@ -635,8 +727,7 @@ function buildPayload(silver, _account, rawFull, rawHalf, options = {}) {
     notes.push(`⚠️ Large pool check: **${split.silver.toLocaleString()}** silver. Double-check before sending.`);
   }
   if (statusNote) notes.push(statusNote);
-  const combinedNote = notes.join('\n');
-  const safeNote = combinedNote.length > 1900 ? `${combinedNote.slice(0, 1897)}...` : combinedNote;
+  const safeNote = clampStr(notes.join('\n'), 1900);
 
   const fields = [
     { name: 'Total Loot', value: `**${split.silver.toLocaleString()}** silver`, inline: true },
@@ -658,7 +749,7 @@ function buildPayload(silver, _account, rawFull, rawHalf, options = {}) {
       name: `100% Split (${full.length})`,
       value:
         full.length > 0
-          ? `${full.map((id) => `<@${id}>`).join(', ')}\n→ **${split.fullShare.toLocaleString()}** silver each`
+          ? clampStr(`${full.map((id) => `<@${id}>`).join(', ')}\n→ **${split.fullShare.toLocaleString()}** silver each`, 1024)
           : '*None selected*',
       inline: false
     },
@@ -666,7 +757,7 @@ function buildPayload(silver, _account, rawFull, rawHalf, options = {}) {
       name: `50% Split (${half.length})`,
       value:
         half.length > 0
-          ? `${half.map((id) => `<@${id}>`).join(', ')}\n→ **${split.halfShare.toLocaleString()}** silver each`
+          ? clampStr(`${half.map((id) => `<@${id}>`).join(', ')}\n→ **${split.halfShare.toLocaleString()}** silver each`, 1024)
           : '*None selected*',
       inline: false
     }
@@ -679,7 +770,7 @@ function buildPayload(silver, _account, rawFull, rawHalf, options = {}) {
     if (payouts.length > 20) previewLines.push(`...and ${payouts.length - 20} more`);
     fields.push({
       name: 'Final Totals Preview',
-      value: previewLines.join(' • '),
+      value: clampStr(previewLines.join(' • '), 1024),
       inline: false
     });
   }
@@ -787,7 +878,7 @@ function parseJsonStringArray(rawText) {
 }
 
 async function extractUsernamesFromSingleImage(attachment, apiKey) {
-  const imgRes = await fetch(attachment.url);
+  const imgRes = await fetchWithTimeout(attachment.url, {}, 15_000);
   if (!imgRes.ok) {
     throw new Error(`Failed to download image (${imgRes.status})`);
   }
@@ -826,13 +917,14 @@ async function extractUsernamesFromSingleImage(attachment, apiKey) {
 
   for (const model of models) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const geminiRes = await fetch(
+      const geminiRes = await fetchWithTimeout(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: requestBody
-        }
+        },
+        18_000
       );
 
       if (geminiRes.ok) {
@@ -932,7 +1024,7 @@ function pruneMemberCache(now = Date.now()) {
       memberCache.delete(key);
     }
   }
-  while (memberCache.size > MAX_MEMBER_CACHE_ENTRIES) {
+  while (memberCache.size >= MAX_MEMBER_CACHE_GUILDS) {
     const oldestKey = memberCache.keys().next().value;
     if (oldestKey === undefined) break;
     memberCache.delete(oldestKey);
@@ -953,12 +1045,20 @@ async function fetchGuildMembers(guildId, discordToken) {
 
   while (true) {
     const url = `https://discord.com/api/v10/guilds/${guildId}/members?limit=1000&after=${after}`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bot ${discordToken}` }
-    });
+    const res = await fetchWithTimeout(
+      url,
+      {
+        headers: { Authorization: `Bot ${discordToken}` }
+      },
+      12_000
+    );
 
     if (!res.ok) {
-      throw new Error(`Failed to fetch guild members (${res.status}): ${await res.text()}`);
+      const errText = await res.text();
+      if (res.status === 403 || errText.includes('50001')) {
+        throw new Error('Missing Server Members Intent or guild access (enable Server Members Intent in Discord Developer Portal).');
+      }
+      throw new Error(`Failed to fetch guild members (${res.status}): ${errText}`);
     }
 
     const page = await res.json();
@@ -970,7 +1070,6 @@ async function fetchGuildMembers(guildId, discordToken) {
   }
 
   memberCache.set(guildId, { members, fetchedAt: Date.now() });
-  pruneMemberCache(Date.now());
   return members;
 }
 
@@ -1101,38 +1200,28 @@ function buildResultEmbeds(silver, payerId, taxAmount, remainder, results, faile
       : '';
 
   const header = `**Total Pool:** ${silver.toLocaleString()} silver${taxLine}${remainderLine}${retryLine}\n**Paid By:** <@${payerId}>\n\n`;
-  const chunks = [];
-  let current = header;
+  const chunks = chunkLines(results, header, 3900);
 
-  for (const line of results) {
-    if (current.length + line.length + 1 > 3900) {
-      chunks.push(current);
-      current = line;
-    } else {
-      current += (current === header ? '' : '\n') + line;
-    }
-  }
-  if (current) chunks.push(current);
-
-  return chunks.slice(0, 10).map((desc, idx) => ({
+  const embeds = chunks.slice(0, 10).map((desc, idx) => ({
     title: idx === 0 ? '✅ Guild Loot Distributed' : `✅ Guild Loot Distributed (Part ${idx + 1})`,
     color: failedIds.length > 0 ? 0xe67e22 : 0x2ecc71,
     description: desc,
     ...(idx === chunks.length - 1 ? { timestamp: new Date().toISOString() } : {})
   }));
+
+  return capEmbedsTotalChars(embeds);
 }
 
 function normalizeRetryAfterMs(rawRetryAfter) {
   const num = Number(rawRetryAfter);
   if (!Number.isFinite(num) || num <= 0) return 2000;
-  // UnbelievaBoat / HTTP Retry-After can be seconds (< 120) or ms
   const ms = num < 120 ? num * 1000 : num;
   return Math.min(Math.max(ms + 150, 500), 8000);
 }
 
 async function patchUnbelievaBoatCash({ guildId, userId, amount, reason, ubToken, sleep }) {
   async function attemptPatch(attempt = 0) {
-    const ubRes = await fetch(
+    const ubRes = await fetchWithTimeout(
       `https://unbelievaboat.com/api/v1/guilds/${guildId}/users/${userId}`,
       {
         method: 'PATCH',
@@ -1144,7 +1233,8 @@ async function patchUnbelievaBoatCash({ guildId, userId, amount, reason, ubToken
           cash: amount,
           reason
         })
-      }
+      },
+      12_000
     );
 
     const text = await ubRes.text();
@@ -1204,6 +1294,8 @@ async function runPayouts({
     const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
     if (!ubToken) throw new Error('Missing UNBELIEVABOAT_TOKEN');
     if (!discordToken) throw new Error('Missing DISCORD_TOKEN');
+
+    requireRedisOrThrow();
 
     if (doneLockKey) {
       const firstTime = await acquireLock(doneLockKey, 86400);
@@ -1320,7 +1412,7 @@ async function runPayouts({
     console.error('Payout error:', err);
     if (acquiredDoneLock && doneLockKey) await releaseLock(doneLockKey);
     await editOriginalResponse(appId, interactionToken, {
-      content: `Payout error: ${err.message}`,
+      content: clampStr(`Payout error: ${err.message}`, 2000),
       embeds: [],
       components: []
     });
@@ -1345,10 +1437,12 @@ async function runUndoLastPayout({
     if (!ubToken) throw new Error('Missing UNBELIEVABOAT_TOKEN');
     if (!discordToken) throw new Error('Missing DISCORD_TOKEN');
 
+    requireRedisOrThrow();
+
     const last = await getLastPayoutRecord(guildId);
     if (!last || !Array.isArray(last.entries) || last.entries.length === 0) {
       await editOriginalResponse(appId, interactionToken, {
-        content: 'No recent payout found to undo (requires Upstash Redis).',
+        content: 'No recent payout found to undo.',
         embeds: [],
         components: []
       });
@@ -1395,6 +1489,7 @@ async function runUndoLastPayout({
     const lines = [];
     const failedUndo = [];
     const newlyReversedKeys = [...alreadyReversedKeys];
+    let statePersistError = null;
 
     for (let i = 0; i < pendingEntries.length; i++) {
       if (i > 0) await sleep(120);
@@ -1417,42 +1512,69 @@ async function runUndoLastPayout({
     }
 
     const allDone = failedUndo.length === 0;
-    await updateLastPayoutUndoState(guildId, last, {
-      reversedKeys: newlyReversedKeys,
-      reversed: allDone,
-      reversedBy: officerId
-    });
+    try {
+      await updateLastPayoutUndoState(guildId, last, {
+        reversedKeys: newlyReversedKeys,
+        reversed: allDone,
+        reversedBy: officerId
+      });
+    } catch (redisErr) {
+      statePersistError = redisErr;
+      console.error('Failed to persist undo state to Redis:', redisErr);
+    }
 
-    const postedToChannel = await postReceiptWithFallback(
-      preferredLogChannel,
-      channelId,
-      discordToken,
-      {
-        content: allDone
-          ? `**Payout \`${last.id}\` Reversed**`
-          : `**Partial Undo for Payout \`${last.id}\`**`,
-        embeds: [
-          {
-            title: '↩️ Payout Reversal Receipt',
-            color: allDone ? 0x3498db : 0xe67e22,
-            description: `**Reversed By:** <@${officerId}>\n**Original Payer:** <@${last.payerId}>\n\n${lines.join('\n')}`,
-            timestamp: new Date().toISOString()
-          }
-        ]
-      }
+    const undoChunks = chunkLines(
+      lines,
+      `**Reversed By:** <@${officerId}>\n**Original Payer:** <@${last.payerId}>\n\n`,
+      3900
+    );
+    const undoEmbeds = capEmbedsTotalChars(
+      undoChunks.slice(0, 10).map((desc, idx) => ({
+        title: idx === 0 ? '↩️ Payout Reversal Receipt' : `↩️ Payout Reversal Receipt (Part ${idx + 1})`,
+        color: allDone && !statePersistError ? 0x3498db : 0xe67e22,
+        description: desc,
+        ...(idx === undoChunks.length - 1 ? { timestamp: new Date().toISOString() } : {})
+      }))
     );
 
+    let postedToChannel = preferredLogChannel;
+    let receiptError = null;
+    try {
+      postedToChannel = await postReceiptWithFallback(
+        preferredLogChannel,
+        channelId,
+        discordToken,
+        {
+          content: allDone
+            ? `**Payout \`${last.id}\` Reversed**`
+            : `**Partial Undo for Payout \`${last.id}\`**`,
+          embeds: undoEmbeds
+        }
+      );
+    } catch (err) {
+      receiptError = err;
+      console.error('Failed to post undo receipt:', err);
+    }
+
+    const warnings = [];
+    if (statePersistError) warnings.push('Redis state save failed — verify balances before retrying.');
+    if (receiptError) warnings.push(`Receipt post failed: ${receiptError.message}`);
+    const warningSuffix = warnings.length > 0 ? ` ⚠️ ${warnings.join(' ')}` : '';
+
     await editOriginalResponse(appId, interactionToken, {
-      content: allDone
-        ? `Reversed last payout (\`${last.id}\`) and logged in <#${postedToChannel}>.`
-        : `Partial undo for \`${last.id}\` (${newlyReversedKeys.length}/${last.entries.length} reversed). Run \`/undo\` again to retry remaining.`,
+      content: clampStr(
+        allDone
+          ? `Reversed last payout (\`${last.id}\`)${receiptError ? '' : ` and logged in <#${postedToChannel}>`}.${warningSuffix}`
+          : `Partial undo for \`${last.id}\` (${newlyReversedKeys.length}/${last.entries.length} reversed). Run \`/undo\` again to retry remaining.${warningSuffix}`,
+        2000
+      ),
       embeds: [],
       components: []
     });
   } catch (err) {
     console.error('Undo payout error:', err);
     await editOriginalResponse(appId, interactionToken, {
-      content: `Undo error: ${err.message}`,
+      content: clampStr(`Undo error: ${err.message}`, 2000),
       embeds: [],
       components: []
     });
@@ -1481,7 +1603,12 @@ export default async function handler(req, res) {
       return res.status(401).send('Invalid request signature');
     }
 
-    const interaction = JSON.parse(rawBody.toString('utf8'));
+    let interaction;
+    try {
+      interaction = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      return res.status(400).send('Invalid JSON payload');
+    }
 
     if (interaction.type === InteractionType.PING) {
       return res.status(200).json({ type: InteractionResponseType.PONG });
