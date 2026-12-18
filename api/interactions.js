@@ -9,8 +9,11 @@ export const config = {
 
 const memberCache = new Map();
 const MEMBER_CACHE_TTL_MS = 90_000;
+const MAX_MEMBER_CACHE_ENTRIES = 100;
 const BIG_POOL_THRESHOLD = 250_000_000;
 const MAX_SIPHON_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SIPHON_TEXT_CHARS = 2_500_000;
+const SNOWFLAKE_RE = /^\d{17,20}$/;
 
 function normalizeAccount() {
   return 'cash';
@@ -19,6 +22,12 @@ function normalizeAccount() {
 function formatSigned(num) {
   const n = Number(num) || 0;
   return `${n >= 0 ? '+' : '-'}${Math.abs(n).toLocaleString()}`;
+}
+
+function sanitizeTableText(val) {
+  return String(val || '')
+    .replace(/[\u0000-\u001F\u007F`]/g, '')
+    .trim();
 }
 
 function parseCsvSet(envValue) {
@@ -73,8 +82,8 @@ async function readRawBody(req) {
 }
 
 function dedupeLists(fullUsers = [], halfUsers = [], priority = 'full') {
-  const fullUnique = [...new Set(fullUsers)];
-  const halfUnique = [...new Set(halfUsers)];
+  const fullUnique = [...new Set(fullUsers.filter((id) => SNOWFLAKE_RE.test(String(id))))];
+  const halfUnique = [...new Set(halfUsers.filter((id) => SNOWFLAKE_RE.test(String(id))))];
 
   if (priority === 'half') {
     const half = halfUnique;
@@ -91,7 +100,7 @@ function parseIdsFromField(embed, fieldNamePrefix) {
   const field = embed?.fields?.find((f) => f.name?.startsWith(fieldNamePrefix));
   if (!field?.value || field.value === '*None selected*') return [];
   const firstLine = field.value.split('\n')[0] || '';
-  return [...firstLine.matchAll(/<@(\d+)>/g)].map((m) => m[1]);
+  return [...firstLine.matchAll(/<@(\d{17,20})>/g)].map((m) => m[1]);
 }
 
 function calculateSplit(silver, fullCount, halfCount, taxPercent = 0) {
@@ -128,9 +137,9 @@ function buildFinalPayoutPlan(full, half, split, payerId) {
   let remainderRecipientId = '';
 
   if (split.remainder > 0) {
-    if (remainderMode === 'payer' && payerId && payerId !== 'Unknown') {
+    if (remainderMode === 'payer' && payerId && SNOWFLAKE_RE.test(payerId)) {
       remainderRecipientId = payerId;
-    } else if (remainderMode === 'guild_bank' && guildBankUserId) {
+    } else if (remainderMode === 'guild_bank' && SNOWFLAKE_RE.test(guildBankUserId)) {
       remainderRecipientId = guildBankUserId;
     }
   }
@@ -207,11 +216,14 @@ async function savePayoutRecord(guildId, record) {
   if (!redis || !guildId) return;
 
   const serialized = JSON.stringify(record);
-  await redisPipeline([
-    ['SET', `payout:last:${guildId}`, serialized, 'EX', 604800],
+  const commands = [
     ['LPUSH', `payout:history:${guildId}`, serialized],
     ['LTRIM', `payout:history:${guildId}`, '0', '24']
-  ]);
+  ];
+  if (Array.isArray(record.entries) && record.entries.length > 0) {
+    commands.unshift(['SET', `payout:last:${guildId}`, serialized, 'EX', 604800]);
+  }
+  await redisPipeline(commands);
 }
 
 async function getLastPayoutRecord(guildId) {
@@ -231,13 +243,13 @@ async function getLastPayoutRecord(guildId) {
   }
 }
 
-async function updateLastPayoutUndoState(guildId, record, { reversedIds, reversed, reversedBy }) {
+async function updateLastPayoutUndoState(guildId, record, { reversedKeys, reversed, reversedBy }) {
   const redis = getRedisConfig();
   if (!redis || !guildId || !record) return;
 
   const updated = {
     ...record,
-    reversedIds: [...new Set(reversedIds || [])],
+    reversedKeys: [...new Set(reversedKeys || [])],
     reversed: Boolean(reversed),
     reversedAt: new Date().toISOString(),
     reversedBy
@@ -298,6 +310,33 @@ function unquoteCell(val) {
   return String(val || '').trim().replace(/^"+|"+$/g, '').trim();
 }
 
+function splitLogRow(line) {
+  if (line.includes('\t')) {
+    return line.split('\t');
+  }
+  const cols = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current);
+  return cols;
+}
+
 function parseLogTimestamp(dateStr) {
   const cleaned = String(dateStr || '').trim();
   const match = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
@@ -327,14 +366,14 @@ function parseSiphonedLogsText(rawText) {
   let maxDateStr = '';
 
   for (const line of lines) {
-    const cols = line.includes('\t') ? line.split('\t') : line.split(',');
+    const cols = splitLogRow(line);
     if (cols.length < 4) {
       skippedRows += 1;
       continue;
     }
 
     const dateCol = unquoteCell(cols[0]);
-    const playerCol = unquoteCell(cols[1]);
+    const playerCol = sanitizeTableText(unquoteCell(cols[1]));
     const reasonCol = unquoteCell(cols[2]);
     const amountCol = unquoteCell(cols[3]);
 
@@ -414,9 +453,10 @@ function parseSiphonedLogsText(rawText) {
 }
 
 function buildSiphonResultEmbeds(filename, officerId, parsed) {
+  const safeFilename = sanitizeTableText(filename);
   const rangeText =
     parsed.minDateStr && parsed.maxDateStr
-      ? `\`${parsed.minDateStr}\` → \`${parsed.maxDateStr}\` (${parsed.spanDays.toFixed(1)}d)`
+      ? `\`${sanitizeTableText(parsed.minDateStr)}\` → \`${sanitizeTableText(parsed.maxDateStr)}\` (${parsed.spanDays.toFixed(1)}d)`
       : 'Unknown';
 
   const nameWidth = Math.min(18, Math.max(6, ...parsed.players.map((p) => p.player.length)));
@@ -458,7 +498,7 @@ function buildSiphonResultEmbeds(filename, officerId, parsed) {
       color: parsed.isShortSpan ? 0xe67e22 : 0x1abc9c,
       description: `\`\`\`text\n${headerLine}\n${divider}\n${rows.join('\n')}\n\`\`\``,
       footer: {
-        text: `File: ${filename} • Rows: ${parsed.rowCount} (skipped ${parsed.skippedRows})`
+        text: `File: ${safeFilename} • Rows: ${parsed.rowCount} (skipped ${parsed.skippedRows})`
       }
     };
 
@@ -497,7 +537,7 @@ async function handleSiphonedLogsCommand({
     const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
     if (!discordToken) throw new Error('Missing DISCORD_TOKEN');
 
-    const filename = String(attachment.filename || 'siphon.txt').slice(0, 100);
+    const filename = sanitizeTableText(attachment.filename || 'siphon.txt').slice(0, 100) || 'siphon.txt';
     if (typeof attachment.size === 'number' && attachment.size > MAX_SIPHON_FILE_BYTES) {
       throw new Error('Log file exceeds 2 MB limit');
     }
@@ -508,6 +548,10 @@ async function handleSiphonedLogsCommand({
     }
 
     const rawText = await fileRes.text();
+    if (rawText.length > MAX_SIPHON_TEXT_CHARS) {
+      throw new Error('Log file exceeds 2 MB text limit');
+    }
+
     const parsed = parseSiphonedLogsText(rawText);
 
     if (parsed.rowCount === 0) {
@@ -882,9 +926,25 @@ function normalizeForFuzzyMatch(str) {
     .replace(/[^a-z0-9]/g, '');
 }
 
+function pruneMemberCache(now = Date.now()) {
+  for (const [key, entry] of memberCache.entries()) {
+    if (!entry || now - entry.fetchedAt >= MEMBER_CACHE_TTL_MS) {
+      memberCache.delete(key);
+    }
+  }
+  while (memberCache.size > MAX_MEMBER_CACHE_ENTRIES) {
+    const oldestKey = memberCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memberCache.delete(oldestKey);
+  }
+}
+
 async function fetchGuildMembers(guildId, discordToken) {
+  const now = Date.now();
+  pruneMemberCache(now);
+
   const cached = memberCache.get(guildId);
-  if (cached && Date.now() - cached.fetchedAt < MEMBER_CACHE_TTL_MS) {
+  if (cached && now - cached.fetchedAt < MEMBER_CACHE_TTL_MS) {
     return cached.members;
   }
 
@@ -910,6 +970,7 @@ async function fetchGuildMembers(guildId, discordToken) {
   }
 
   memberCache.set(guildId, { members, fetchedAt: Date.now() });
+  pruneMemberCache(Date.now());
   return members;
 }
 
@@ -951,10 +1012,10 @@ async function matchNamesToGuildMembers(scannedNames, guildId, discordToken) {
         continue;
       }
 
-      if (targetNorm.length >= 4) {
+      if (targetNorm.length >= 5) {
         const partialMatches = memberProfiles.filter((p) =>
           p.normCandidates.some(
-            (c) => c.length >= 4 && (c.includes(targetNorm) || targetNorm.includes(c))
+            (c) => c.length >= 5 && (c.includes(targetNorm) || targetNorm.includes(c))
           )
         );
         if (partialMatches.length === 1) {
@@ -1061,6 +1122,14 @@ function buildResultEmbeds(silver, payerId, taxAmount, remainder, results, faile
   }));
 }
 
+function normalizeRetryAfterMs(rawRetryAfter) {
+  const num = Number(rawRetryAfter);
+  if (!Number.isFinite(num) || num <= 0) return 2000;
+  // UnbelievaBoat / HTTP Retry-After can be seconds (< 120) or ms
+  const ms = num < 120 ? num * 1000 : num;
+  return Math.min(Math.max(ms + 150, 500), 8000);
+}
+
 async function patchUnbelievaBoatCash({ guildId, userId, amount, reason, ubToken, sleep }) {
   async function attemptPatch(attempt = 0) {
     const ubRes = await fetch(
@@ -1082,15 +1151,20 @@ async function patchUnbelievaBoatCash({ guildId, userId, amount, reason, ubToken
 
     if (ubRes.status === 429 && attempt < 3) {
       let waitMs = 2000;
+      let parsedRetry = false;
       try {
         const parsed = JSON.parse(text);
         if (typeof parsed.retry_after === 'number') {
-          waitMs = Math.min(parsed.retry_after + 150, 8000);
+          waitMs = normalizeRetryAfterMs(parsed.retry_after);
+          parsedRetry = true;
         }
       } catch {
-        const headerRetry = Number(ubRes.headers.get('retry-after'));
-        if (!Number.isNaN(headerRetry) && headerRetry > 0) {
-          waitMs = Math.min(headerRetry * 1000 + 150, 8000);
+        // Non-JSON 429 body
+      }
+      if (!parsedRetry) {
+        const headerRetry = ubRes.headers.get('retry-after');
+        if (headerRetry !== null) {
+          waitMs = normalizeRetryAfterMs(headerRetry);
         }
       }
       await sleep(waitMs);
@@ -1123,6 +1197,7 @@ async function runPayouts({
   const taxPercent = getTaxPercent();
   const doneLockKey = messageId ? `payout:done:${messageId}` : '';
   const inflightLockKey = messageId ? `payout:inflight:${messageId}` : '';
+  let acquiredDoneLock = false;
 
   try {
     const ubToken = process.env.UNBELIEVABOAT_TOKEN?.trim() || '';
@@ -1140,6 +1215,7 @@ async function runPayouts({
         });
         return;
       }
+      acquiredDoneLock = true;
     }
 
     if (inflightLockKey) {
@@ -1221,7 +1297,7 @@ async function runPayouts({
         account: cleanAccount,
         entries: succeededEntries,
         failedIds,
-        reversedIds: [],
+        reversedKeys: [],
         reversed: false
       });
     } catch (redisErr) {
@@ -1242,7 +1318,7 @@ async function runPayouts({
     });
   } catch (err) {
     console.error('Payout error:', err);
-    if (doneLockKey) await releaseLock(doneLockKey);
+    if (acquiredDoneLock && doneLockKey) await releaseLock(doneLockKey);
     await editOriginalResponse(appId, interactionToken, {
       content: `Payout error: ${err.message}`,
       embeds: [],
@@ -1279,8 +1355,21 @@ async function runUndoLastPayout({
       return;
     }
 
-    const alreadyReversed = new Set(Array.isArray(last.reversedIds) ? last.reversedIds : []);
-    const pendingEntries = last.entries.filter((entry) => !alreadyReversed.has(entry.id));
+    const hasReversedKeys = Array.isArray(last.reversedKeys) && last.reversedKeys.length > 0;
+    const legacyReversedIds = new Set(
+      !hasReversedKeys && Array.isArray(last.reversedIds) ? last.reversedIds : []
+    );
+    const alreadyReversedKeys = new Set(
+      Array.isArray(last.reversedKeys) ? last.reversedKeys : []
+    );
+
+    const keyedEntries = last.entries.map((entry, idx) => ({
+      key: `${entry.id}:${idx}`,
+      entry
+    }));
+    const pendingEntries = keyedEntries.filter(
+      ({ key, entry }) => !alreadyReversedKeys.has(key) && !legacyReversedIds.has(entry.id)
+    );
 
     if (last.reversed || pendingEntries.length === 0) {
       await editOriginalResponse(appId, interactionToken, {
@@ -1305,11 +1394,11 @@ async function runUndoLastPayout({
     const preferredLogChannel = last.logChannelId || process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
     const lines = [];
     const failedUndo = [];
-    const newlyReversed = [...alreadyReversed];
+    const newlyReversedKeys = [...alreadyReversedKeys];
 
     for (let i = 0; i < pendingEntries.length; i++) {
       if (i > 0) await sleep(120);
-      const entry = pendingEntries[i];
+      const { key, entry } = pendingEntries[i];
       try {
         await patchUnbelievaBoatCash({
           guildId,
@@ -1319,7 +1408,7 @@ async function runUndoLastPayout({
           ubToken,
           sleep
         });
-        newlyReversed.push(entry.id);
+        newlyReversedKeys.push(key);
         lines.push(`UNDO <@${entry.id}>: **-${Number(entry.amount).toLocaleString()}** (cash)`);
       } catch (err) {
         failedUndo.push(entry.id);
@@ -1329,7 +1418,7 @@ async function runUndoLastPayout({
 
     const allDone = failedUndo.length === 0;
     await updateLastPayoutUndoState(guildId, last, {
-      reversedIds: newlyReversed,
+      reversedKeys: newlyReversedKeys,
       reversed: allDone,
       reversedBy: officerId
     });
@@ -1356,7 +1445,7 @@ async function runUndoLastPayout({
     await editOriginalResponse(appId, interactionToken, {
       content: allDone
         ? `Reversed last payout (\`${last.id}\`) and logged in <#${postedToChannel}>.`
-        : `Partial undo for \`${last.id}\` (${newlyReversed.length}/${last.entries.length} reversed). Run \`/undo\` again to retry remaining.`,
+        : `Partial undo for \`${last.id}\` (${newlyReversedKeys.length}/${last.entries.length} reversed). Run \`/undo\` again to retry remaining.`,
       embeds: [],
       components: []
     });
@@ -1396,6 +1485,16 @@ export default async function handler(req, res) {
 
     if (interaction.type === InteractionType.PING) {
       return res.status(200).json({ type: InteractionResponseType.PONG });
+    }
+
+    if (!interaction.guild_id) {
+      return res.status(200).json({
+        type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          flags: 64,
+          content: 'This bot can only be used inside a server.'
+        }
+      });
     }
 
     if (interaction.type === InteractionType.APPLICATION_COMMAND) {
@@ -1584,7 +1683,9 @@ export default async function handler(req, res) {
       }
 
       if (action === 'full') {
-        const picked = Array.isArray(interaction.data.values) ? interaction.data.values : [];
+        const picked = Array.isArray(interaction.data.values)
+          ? interaction.data.values.filter((id) => SNOWFLAKE_RE.test(String(id)))
+          : [];
         return res.status(200).json({
           type: InteractionResponseType.UPDATE_MESSAGE,
           data: buildPayload(silver, account, [...fullUsers, ...picked], halfUsers, {
@@ -1595,7 +1696,9 @@ export default async function handler(req, res) {
       }
 
       if (action === 'half') {
-        const picked = Array.isArray(interaction.data.values) ? interaction.data.values : [];
+        const picked = Array.isArray(interaction.data.values)
+          ? interaction.data.values.filter((id) => SNOWFLAKE_RE.test(String(id)))
+          : [];
         return res.status(200).json({
           type: InteractionResponseType.UPDATE_MESSAGE,
           data: buildPayload(silver, account, fullUsers, [...halfUsers, ...picked], {
