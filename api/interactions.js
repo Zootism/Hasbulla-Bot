@@ -10,9 +10,15 @@ export const config = {
 const memberCache = new Map();
 const MEMBER_CACHE_TTL_MS = 90_000;
 const BIG_POOL_THRESHOLD = 250_000_000;
+const MAX_SIPHON_FILE_BYTES = 2 * 1024 * 1024;
 
 function normalizeAccount() {
   return 'cash';
+}
+
+function formatSigned(num) {
+  const n = Number(num) || 0;
+  return `${n >= 0 ? '+' : '-'}${Math.abs(n).toLocaleString()}`;
 }
 
 function parseCsvSet(envValue) {
@@ -146,6 +152,7 @@ function buildFinalPayoutPlan(full, half, split, payerId) {
   return {
     payouts,
     remainderRecipientId,
+    remainderMode,
     finalRemainder: remainderRecipientId ? 0 : split.remainder
   };
 }
@@ -215,6 +222,8 @@ async function getLastPayoutRecord(guildId) {
   const raw = data?.[0]?.result;
   if (!raw) return null;
 
+  if (typeof raw === 'object') return raw;
+
   try {
     return JSON.parse(raw);
   } catch {
@@ -222,29 +231,351 @@ async function getLastPayoutRecord(guildId) {
   }
 }
 
-async function markLastPayoutReversed(guildId, record, reversedBy) {
+async function updateLastPayoutUndoState(guildId, record, { reversedIds, reversed, reversedBy }) {
   const redis = getRedisConfig();
   if (!redis || !guildId || !record) return;
 
   const updated = {
     ...record,
-    reversed: true,
+    reversedIds: [...new Set(reversedIds || [])],
+    reversed: Boolean(reversed),
     reversedAt: new Date().toISOString(),
     reversedBy
   };
   await redisPipeline([['SET', `payout:last:${guildId}`, JSON.stringify(updated), 'EX', 604800]]);
 }
 
-function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
+async function saveSiphonLogRecord(guildId, record) {
+  const redis = getRedisConfig();
+  if (!redis || !guildId) return;
+
+  const serialized = JSON.stringify(record);
+  await redisPipeline([
+    ['SET', `siphon:last:${guildId}`, serialized, 'EX', 2592000],
+    ['LPUSH', `siphon:history:${guildId}`, serialized],
+    ['LTRIM', `siphon:history:${guildId}`, '0', '24']
+  ]);
+}
+
+async function postChannelReceipt(channelId, discordToken, body) {
+  const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bot ${discordToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+  return res.ok;
+}
+
+async function postReceiptWithFallback(preferredChannelId, fallbackChannelId, discordToken, body) {
+  const target = preferredChannelId || fallbackChannelId;
+  const ok = await postChannelReceipt(target, discordToken, body);
+  if (ok) return target;
+
+  if (fallbackChannelId && target !== fallbackChannelId) {
+    const fallbackOk = await postChannelReceipt(fallbackChannelId, discordToken, body);
+    if (fallbackOk) return fallbackChannelId;
+  }
+
+  throw new Error('Failed to post receipt to log and fallback channels');
+}
+
+async function editOriginalResponse(appId, token, payload) {
+  const res = await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!res.ok) {
+    console.error('Failed to edit original response:', res.status, await res.text());
+  }
+}
+
+function unquoteCell(val) {
+  return String(val || '').trim().replace(/^"+|"+$/g, '').trim();
+}
+
+function parseLogTimestamp(dateStr) {
+  const cleaned = String(dateStr || '').trim();
+  const match = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss] = match;
+  const ms = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), Number(ss));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function parseSiphonedLogsText(rawText) {
+  const lines = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const byPlayer = new Map();
+  let totalDeposit = 0;
+  let totalWithdrawal = 0;
+  let rowCount = 0;
+  let skippedRows = 0;
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  let minDateStr = '';
+  let maxDateStr = '';
+
+  for (const line of lines) {
+    const cols = line.includes('\t') ? line.split('\t') : line.split(',');
+    if (cols.length < 4) {
+      skippedRows += 1;
+      continue;
+    }
+
+    const dateCol = unquoteCell(cols[0]);
+    const playerCol = unquoteCell(cols[1]);
+    const reasonCol = unquoteCell(cols[2]);
+    const amountCol = unquoteCell(cols[3]);
+
+    if (
+      dateCol.toLowerCase() === 'date' &&
+      playerCol.toLowerCase() === 'player' &&
+      reasonCol.toLowerCase() === 'reason'
+    ) {
+      continue;
+    }
+
+    const amount = Number(amountCol.replace(/,/g, ''));
+    if (!playerCol || !Number.isFinite(amount)) {
+      skippedRows += 1;
+      continue;
+    }
+
+    const ts = parseLogTimestamp(dateCol);
+    if (ts !== null) {
+      if (ts < minMs) {
+        minMs = ts;
+        minDateStr = dateCol;
+      }
+      if (ts > maxMs) {
+        maxMs = ts;
+        maxDateStr = dateCol;
+      }
+    }
+
+    rowCount += 1;
+    const key = playerCol.toLowerCase();
+    const stats = byPlayer.get(key) || {
+      player: playerCol,
+      deposit: 0,
+      withdrawal: 0,
+      net: 0,
+      count: 0
+    };
+
+    const reasonLower = reasonCol.toLowerCase();
+    const absAmt = Math.abs(amount);
+    if (reasonLower.includes('withdraw') || amount < 0) {
+      stats.withdrawal += absAmt;
+      totalWithdrawal += absAmt;
+      stats.net -= absAmt;
+    } else {
+      stats.deposit += absAmt;
+      totalDeposit += absAmt;
+      stats.net += absAmt;
+    }
+
+    stats.count += 1;
+    byPlayer.set(key, stats);
+  }
+
+  const spanDays =
+    Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs >= minMs
+      ? (maxMs - minMs) / (1000 * 60 * 60 * 24)
+      : 0;
+
+  const players = [...byPlayer.values()].sort((a, b) =>
+    a.player.localeCompare(b.player, undefined, { sensitivity: 'base' })
+  );
+
+  return {
+    rowCount,
+    skippedRows,
+    totalDeposit,
+    totalWithdrawal,
+    totalNet: totalDeposit - totalWithdrawal,
+    minDateStr,
+    maxDateStr,
+    spanDays,
+    isShortSpan: rowCount > 0 && spanDays < 7,
+    players
+  };
+}
+
+function buildSiphonResultEmbeds(filename, officerId, parsed) {
+  const rangeText =
+    parsed.minDateStr && parsed.maxDateStr
+      ? `\`${parsed.minDateStr}\` → \`${parsed.maxDateStr}\` (${parsed.spanDays.toFixed(1)}d)`
+      : 'Unknown';
+
+  const nameWidth = Math.min(18, Math.max(6, ...parsed.players.map((p) => p.player.length)));
+  const pad = (str, len) => String(str).slice(0, len).padEnd(len, ' ');
+
+  const tableRows = parsed.players.map((p) => {
+    const name = pad(p.player, nameWidth);
+    const dep = `+${p.deposit.toLocaleString()}`;
+    const wit = `-${p.withdrawal.toLocaleString()}`;
+    const net = formatSigned(p.net);
+    return `${name}  IN ${dep.padStart(8)}  OUT ${wit.padStart(8)}  NET ${net.padStart(8)}`;
+  });
+
+  const headerLine = `${pad('Player', nameWidth)}  ${'Deposited'.padStart(11)}  ${'Withdrawn'.padStart(12)}  ${'Net'.padStart(12)}`;
+  const divider = '-'.repeat(headerLine.length);
+
+  const blocks = [];
+  let currentRows = [];
+  let currentLen = 0;
+
+  for (const row of tableRows) {
+    if (currentLen + row.length + 1 > 3400 && currentRows.length > 0) {
+      blocks.push(currentRows);
+      currentRows = [row];
+      currentLen = row.length;
+    } else {
+      currentRows.push(row);
+      currentLen += row.length + 1;
+    }
+  }
+  if (currentRows.length > 0) blocks.push(currentRows);
+
+  return blocks.slice(0, 10).map((rows, idx) => {
+    const embed = {
+      title:
+        idx === 0
+          ? '⚡ Siphoned Energy Report'
+          : `⚡ Siphoned Energy Report (${idx + 1}/${blocks.length})`,
+      color: parsed.isShortSpan ? 0xe67e22 : 0x1abc9c,
+      description: `\`\`\`text\n${headerLine}\n${divider}\n${rows.join('\n')}\n\`\`\``,
+      footer: {
+        text: `File: ${filename} • Rows: ${parsed.rowCount} (skipped ${parsed.skippedRows})`
+      }
+    };
+
+    if (idx === 0) {
+      embed.fields = [
+        { name: 'Window', value: rangeText, inline: false },
+        { name: 'Total Deposited', value: `**+${parsed.totalDeposit.toLocaleString()}**`, inline: true },
+        { name: 'Total Withdrawn', value: `**-${parsed.totalWithdrawal.toLocaleString()}**`, inline: true },
+        { name: 'Net Change', value: `**${formatSigned(parsed.totalNet)}**`, inline: true },
+        { name: 'Logged By', value: `<@${officerId}>`, inline: true },
+        {
+          name: 'Log Health',
+          value: parsed.isShortSpan ? '⚠️ Under 7 days (possible truncation)' : '✅ Full window',
+          inline: true
+        }
+      ];
+    }
+
+    if (idx === blocks.length - 1) {
+      embed.timestamp = new Date().toISOString();
+    }
+
+    return embed;
+  });
+}
+
+async function handleSiphonedLogsCommand({
+  appId,
+  interactionToken,
+  guildId,
+  channelId,
+  officerId,
+  attachment
+}) {
+  try {
+    const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
+    if (!discordToken) throw new Error('Missing DISCORD_TOKEN');
+
+    const filename = String(attachment.filename || 'siphon.txt').slice(0, 100);
+    if (typeof attachment.size === 'number' && attachment.size > MAX_SIPHON_FILE_BYTES) {
+      throw new Error('Log file exceeds 2 MB limit');
+    }
+
+    const fileRes = await fetch(attachment.url);
+    if (!fileRes.ok) {
+      throw new Error(`Failed to download log file (${fileRes.status})`);
+    }
+
+    const rawText = await fileRes.text();
+    const parsed = parseSiphonedLogsText(rawText);
+
+    if (parsed.rowCount === 0) {
+      await editOriginalResponse(appId, interactionToken, {
+        content: '❌ No valid siphoned energy rows found in that file.',
+        embeds: [],
+        components: []
+      });
+      return;
+    }
+
+    const preferredLogChannel = process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
+    const embeds = buildSiphonResultEmbeds(filename, officerId, parsed);
+    const postedToChannel = await postReceiptWithFallback(
+      preferredLogChannel,
+      channelId,
+      discordToken,
+      {
+        content: parsed.isShortSpan
+          ? '⚠️ **Siphoned log recorded (under 7 days — possible in-game truncation).**'
+          : '⚡ **Siphoned log recorded.**',
+        embeds
+      }
+    );
+
+    try {
+      await saveSiphonLogRecord(guildId, {
+        at: new Date().toISOString(),
+        officerId,
+        filename,
+        minDateStr: parsed.minDateStr,
+        maxDateStr: parsed.maxDateStr,
+        spanDays: Number(parsed.spanDays.toFixed(2)),
+        isShortSpan: parsed.isShortSpan,
+        rowCount: parsed.rowCount,
+        totalDeposit: parsed.totalDeposit,
+        totalWithdrawal: parsed.totalWithdrawal,
+        totalNet: parsed.totalNet,
+        players: parsed.players
+      });
+    } catch (redisErr) {
+      console.error('Failed to save siphon log to Redis:', redisErr);
+    }
+
+    const warningNote = parsed.isShortSpan ? ' ⚠️ Warning: log spans under 7 days.' : '';
+    await editOriginalResponse(appId, interactionToken, {
+      content: `⚡ Logged **${parsed.rowCount}** entries from \`${filename}\` in <#${postedToChannel}>.${warningNote}`,
+      embeds: [],
+      components: []
+    });
+  } catch (err) {
+    console.error('Siphoned log error:', err);
+    await editOriginalResponse(appId, interactionToken, {
+      content: `❌ Failed to process siphoned log: ${err.message}`,
+      embeds: [],
+      components: []
+    });
+  }
+}
+
+function buildPayload(silver, _account, rawFull, rawHalf, options = {}) {
   const { disabled = false, statusNote = '', priority = 'full', payerId = 'Unknown' } = options;
-  normalizeAccount(account);
   const taxPercent = getTaxPercent();
   const { full, half } = dedupeLists(rawFull, rawHalf, priority);
   const split = calculateSplit(silver, full.length, half.length, taxPercent);
-  const { payouts } = buildFinalPayoutPlan(full, half, split, payerId);
+  const { payouts, remainderMode } = buildFinalPayoutPlan(full, half, split, payerId);
   const baseId = `${split.silver}|cash`;
 
-  const remainderMode = (process.env.PAYOUT_REMAINDER_MODE || 'keep').toLowerCase();
   const guildBankId = process.env.PAYOUT_GUILD_BANK_USER_ID?.trim() || '';
   const remainderNote =
     split.remainder > 0
@@ -257,7 +588,7 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
 
   const notes = [];
   if (split.silver >= BIG_POOL_THRESHOLD) {
-    notes.push(`Large pool check: **${split.silver.toLocaleString()}** silver. Double-check before sending.`);
+    notes.push(`⚠️ Large pool check: **${split.silver.toLocaleString()}** silver. Double-check before sending.`);
   }
   if (statusNote) notes.push(statusNote);
   const combinedNote = notes.join('\n');
@@ -278,24 +609,22 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
   }
 
   fields.push(
+    { name: 'Remainder', value: `**${split.remainder.toLocaleString()}** silver${remainderNote}`, inline: true },
     {
-      name: `100% Split (${full.length} players)`,
+      name: `100% Split (${full.length})`,
       value:
         full.length > 0
           ? `${full.map((id) => `<@${id}>`).join(', ')}\n→ **${split.fullShare.toLocaleString()}** silver each`
-          : '*None selected*'
+          : '*None selected*',
+      inline: false
     },
     {
-      name: `50% Split (${half.length} players)`,
+      name: `50% Split (${half.length})`,
       value:
         half.length > 0
           ? `${half.map((id) => `<@${id}>`).join(', ')}\n→ **${split.halfShare.toLocaleString()}** silver each`
-          : '*None selected*'
-    },
-    {
-      name: 'Remainder',
-      value: `**${split.remainder.toLocaleString()}** silver${remainderNote}`,
-      inline: true
+          : '*None selected*',
+      inline: false
     }
   );
 
@@ -306,7 +635,8 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
     if (payouts.length > 20) previewLines.push(`...and ${payouts.length - 20} more`);
     fields.push({
       name: 'Final Totals Preview',
-      value: previewLines.join(' • ')
+      value: previewLines.join(' • '),
+      inline: false
     });
   }
 
@@ -315,9 +645,12 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
     content: safeNote || undefined,
     embeds: [
       {
-        title: 'Guild Payout Calculator',
+        title: '💰 Guild Payout Calculator',
         color: 0xf1c40f,
-        fields
+        fields,
+        footer: {
+          text: `Cash-Only • Tax: ${split.taxPercent}% • Remainder: ${remainderMode}`
+        }
       }
     ],
     components: [
@@ -382,18 +715,6 @@ function buildPayload(silver, account, rawFull, rawHalf, options = {}) {
       }
     ]
   };
-}
-
-async function editOriginalResponse(appId, token, payload) {
-  const res = await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-
-  if (!res.ok) {
-    console.error('Failed to edit original response:', res.status, await res.text());
-  }
 }
 
 function parseJsonStringArray(rawText) {
@@ -518,9 +839,7 @@ async function mapWithConcurrency(items, concurrency, worker) {
 
 async function extractUsernamesFromImages(labeledAttachments) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('Missing GEMINI_API_KEY environment variable');
-  }
+  if (!apiKey) throw new Error('Missing GEMINI_API_KEY environment variable');
 
   const settled = await mapWithConcurrency(labeledAttachments, 2, async ({ slot, attachment }) => {
     try {
@@ -665,9 +984,7 @@ async function handleImagePayoutCommand({
 }) {
   try {
     const discordToken = process.env.DISCORD_TOKEN?.trim() || '';
-    if (!discordToken) {
-      throw new Error('Missing DISCORD_TOKEN');
-    }
+    if (!discordToken) throw new Error('Missing DISCORD_TOKEN');
 
     const { names: scannedNames, errors, succeededImages } = await extractUsernamesFromImages(
       labeledAttachments
@@ -737,7 +1054,7 @@ function buildResultEmbeds(silver, payerId, taxAmount, remainder, results, faile
   if (current) chunks.push(current);
 
   return chunks.slice(0, 10).map((desc, idx) => ({
-    title: idx === 0 ? 'Guild Loot Distributed' : `Guild Loot Distributed (Part ${idx + 1})`,
+    title: idx === 0 ? '✅ Guild Loot Distributed' : `✅ Guild Loot Distributed (Part ${idx + 1})`,
     color: failedIds.length > 0 ? 0xe67e22 : 0x2ecc71,
     description: desc,
     ...(idx === chunks.length - 1 ? { timestamp: new Date().toISOString() } : {})
@@ -850,7 +1167,7 @@ async function runPayouts({
     }
 
     const { payouts, finalRemainder } = buildFinalPayoutPlan(full, half, split, payerId);
-    const logChannelId = process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
+    const preferredLogChannel = process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
     const results = [];
     const failedIds = [];
     const succeededEntries = [];
@@ -875,14 +1192,13 @@ async function runPayouts({
       }
     }
 
-    await fetch(`https://discord.com/api/v10/channels/${logChannelId}/messages`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bot ${discordToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        content: failedIds.length > 0 ? '**Payout finished with some failures.**' : '**Payout complete!**',
+    const postedToChannel = await postReceiptWithFallback(
+      preferredLogChannel,
+      channelId,
+      discordToken,
+      {
+        content:
+          failedIds.length > 0 ? '**Payout finished with some failures.**' : '**Payout complete!**',
         embeds: buildResultEmbeds(
           split.silver,
           payerId,
@@ -891,27 +1207,32 @@ async function runPayouts({
           results,
           failedIds
         )
-      })
-    });
+      }
+    );
 
-    await savePayoutRecord(guildId, {
-      id: interactionId,
-      at: new Date().toISOString(),
-      payerId,
-      logChannelId,
-      silver: split.silver,
-      taxAmount: split.taxAmount,
-      account: cleanAccount,
-      entries: succeededEntries,
-      failedIds,
-      reversed: false
-    });
+    try {
+      await savePayoutRecord(guildId, {
+        id: interactionId,
+        at: new Date().toISOString(),
+        payerId,
+        logChannelId: postedToChannel,
+        silver: split.silver,
+        taxAmount: split.taxAmount,
+        account: cleanAccount,
+        entries: succeededEntries,
+        failedIds,
+        reversedIds: [],
+        reversed: false
+      });
+    } catch (redisErr) {
+      console.error('Failed to save payout record to Redis:', redisErr);
+    }
 
     const doneNote =
       failedIds.length > 0
-        ? `Payout finished with ${failedIds.length} failure(s). Check <#${logChannelId}> for retry IDs.`
-        : logChannelId && logChannelId !== channelId
-          ? `Payout complete! Logged in <#${logChannelId}>.`
+        ? `Payout finished with ${failedIds.length} failure(s). Check <#${postedToChannel}> for retry IDs.`
+        : postedToChannel !== channelId
+          ? `Payout complete! Logged in <#${postedToChannel}>.`
           : 'Payout complete!';
 
     await editOriginalResponse(appId, interactionToken, {
@@ -958,7 +1279,10 @@ async function runUndoLastPayout({
       return;
     }
 
-    if (last.reversed) {
+    const alreadyReversed = new Set(Array.isArray(last.reversedIds) ? last.reversedIds : []);
+    const pendingEntries = last.entries.filter((entry) => !alreadyReversed.has(entry.id));
+
+    if (last.reversed || pendingEntries.length === 0) {
       await editOriginalResponse(appId, interactionToken, {
         content: `Payout \`${last.id}\` was already reversed.`,
         embeds: [],
@@ -967,24 +1291,25 @@ async function runUndoLastPayout({
       return;
     }
 
-    undoLockKey = `undo:lock:${last.id}`;
-    const gotUndoLock = await acquireLock(undoLockKey, 604800);
+    undoLockKey = `undo:inflight:${last.id}`;
+    const gotUndoLock = await acquireLock(undoLockKey, 180);
     if (!gotUndoLock) {
       await editOriginalResponse(appId, interactionToken, {
-        content: `Undo already in progress or completed for payout \`${last.id}\`.`,
+        content: `Undo is already in progress for payout \`${last.id}\`.`,
         embeds: [],
         components: []
       });
       return;
     }
 
-    const logChannelId = last.logChannelId || process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
+    const preferredLogChannel = last.logChannelId || process.env.PAYOUT_LOG_CHANNEL_ID?.trim() || channelId;
     const lines = [];
     const failedUndo = [];
+    const newlyReversed = [...alreadyReversed];
 
-    for (let i = 0; i < last.entries.length; i++) {
+    for (let i = 0; i < pendingEntries.length; i++) {
       if (i > 0) await sleep(120);
-      const entry = last.entries[i];
+      const entry = pendingEntries[i];
       try {
         await patchUnbelievaBoatCash({
           guildId,
@@ -994,6 +1319,7 @@ async function runUndoLastPayout({
           ubToken,
           sleep
         });
+        newlyReversed.push(entry.id);
         lines.push(`UNDO <@${entry.id}>: **-${Number(entry.amount).toLocaleString()}** (cash)`);
       } catch (err) {
         failedUndo.push(entry.id);
@@ -1001,50 +1327,48 @@ async function runUndoLastPayout({
       }
     }
 
-    if (failedUndo.length === 0) {
-      await markLastPayoutReversed(guildId, last, officerId);
-    } else {
-      await releaseLock(undoLockKey);
-    }
+    const allDone = failedUndo.length === 0;
+    await updateLastPayoutUndoState(guildId, last, {
+      reversedIds: newlyReversed,
+      reversed: allDone,
+      reversedBy: officerId
+    });
 
-    await fetch(`https://discord.com/api/v10/channels/${logChannelId}/messages`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bot ${discordToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        content:
-          failedUndo.length > 0
-            ? `**Partial Undo for Payout \`${last.id}\`**`
-            : `**Payout \`${last.id}\` Reversed**`,
+    const postedToChannel = await postReceiptWithFallback(
+      preferredLogChannel,
+      channelId,
+      discordToken,
+      {
+        content: allDone
+          ? `**Payout \`${last.id}\` Reversed**`
+          : `**Partial Undo for Payout \`${last.id}\`**`,
         embeds: [
           {
-            title: 'Payout Reversal Receipt',
-            color: failedUndo.length > 0 ? 0xe67e22 : 0x3498db,
+            title: '↩️ Payout Reversal Receipt',
+            color: allDone ? 0x3498db : 0xe67e22,
             description: `**Reversed By:** <@${officerId}>\n**Original Payer:** <@${last.payerId}>\n\n${lines.join('\n')}`,
             timestamp: new Date().toISOString()
           }
         ]
-      })
-    });
+      }
+    );
 
     await editOriginalResponse(appId, interactionToken, {
-      content:
-        failedUndo.length > 0
-          ? `Partial undo for \`${last.id}\`. Check <#${logChannelId}>.`
-          : `Reversed last payout (\`${last.id}\`) and logged in <#${logChannelId}>.`,
+      content: allDone
+        ? `Reversed last payout (\`${last.id}\`) and logged in <#${postedToChannel}>.`
+        : `Partial undo for \`${last.id}\` (${newlyReversed.length}/${last.entries.length} reversed). Run \`/undo\` again to retry remaining.`,
       embeds: [],
       components: []
     });
   } catch (err) {
     console.error('Undo payout error:', err);
-    if (undoLockKey) await releaseLock(undoLockKey);
     await editOriginalResponse(appId, interactionToken, {
       content: `Undo error: ${err.message}`,
       embeds: [],
       components: []
     });
+  } finally {
+    if (undoLockKey) await releaseLock(undoLockKey);
   }
 }
 
@@ -1076,6 +1400,54 @@ export default async function handler(req, res) {
 
     if (interaction.type === InteractionType.APPLICATION_COMMAND) {
       const commandName = interaction.data?.name;
+
+      if (commandName === 'siphoned') {
+        if (!isAuthorizedPayer(interaction)) {
+          return res.status(200).json({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: {
+              flags: 64,
+              content: 'You do not have permission to use `/siphoned logs`.'
+            }
+          });
+        }
+
+        const sub = interaction.data?.options?.[0];
+        if (sub?.name === 'logs') {
+          const fileId = sub.options?.find((o) => o.name === 'file')?.value;
+          const attachment = fileId
+            ? interaction.data?.resolved?.attachments?.[fileId]
+            : null;
+
+          if (!attachment) {
+            return res.status(200).json({
+              type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+              data: {
+                flags: 64,
+                content: '❌ Please attach a valid `.txt` siphoned log file.'
+              }
+            });
+          }
+
+          const officerId = interaction.member?.user?.id || interaction.user?.id || 'Unknown';
+
+          waitUntil(
+            handleSiphonedLogsCommand({
+              appId: interaction.application_id,
+              interactionToken: interaction.token,
+              guildId: interaction.guild_id,
+              channelId: interaction.channel_id,
+              officerId,
+              attachment
+            })
+          );
+
+          return res.status(200).json({
+            type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+            data: { flags: 64 }
+          });
+        }
+      }
 
       if (commandName === 'undo') {
         if (!isAuthorizedPayer(interaction)) {
@@ -1118,16 +1490,21 @@ export default async function handler(req, res) {
         }
 
         const payerId = interaction.member?.user?.id || interaction.user?.id || 'Unknown';
-        const options = interaction.data.options || [];
-        const silver = Number(options.find((o) => o.name === 'silver')?.value || 0);
+        const options = Array.isArray(interaction.data?.options) ? interaction.data.options : [];
+        const rawSilver = Number(options.find((o) => o.name === 'silver')?.value || 0);
+        const silver = Number.isFinite(rawSilver) && rawSilver > 0 ? Math.floor(rawSilver) : 0;
         const account = normalizeAccount();
 
         const resolvedAttachments = interaction.data?.resolved?.attachments || {};
+        const seenIds = new Set();
         const labeledAttachments = ['image', 'image2', 'image3']
           .map((optName) => {
             const id = options.find((o) => o.name === optName)?.value;
-            const attachment = id ? resolvedAttachments[id] : null;
-            return attachment ? { slot: optName, attachment } : null;
+            if (!id || seenIds.has(id)) return null;
+            const attachment = resolvedAttachments[id];
+            if (!attachment) return null;
+            seenIds.add(id);
+            return { slot: optName, attachment };
           })
           .filter(Boolean);
 
@@ -1180,7 +1557,7 @@ export default async function handler(req, res) {
       }
 
       const [action, silverStr = '0'] = customId.split('|');
-      const silver = Number(silverStr) || 0;
+      const silver = Math.max(0, Math.floor(Number(silverStr) || 0));
       const account = normalizeAccount();
       const currentEmbed = interaction.message?.embeds?.[0];
 
