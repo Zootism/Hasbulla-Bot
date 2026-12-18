@@ -3,23 +3,21 @@ require('dotenv').config();
 const commands = [
   {
     name: 'payout',
-    description: 'Calculate and distribute guild loot payouts',
+    description: 'Calculate and distribute guild loot payouts (Cash only)',
     options: [
       {
         name: 'silver',
         description: 'Total silver pool to split',
         type: 4, // INTEGER
-        required: true
+        required: true,
+        min_value: 1
       },
       {
         name: 'account',
-        description: 'Where to send the silver (cash or bank)',
+        description: 'Destination account (Cash only)',
         type: 3, // STRING
         required: true,
-        choices: [
-          { name: 'Cash', value: 'cash' },
-          { name: 'Bank', value: 'bank' }
-        ]
+        choices: [{ name: 'Cash', value: 'cash' }]
       },
       {
         name: 'image',
@@ -40,6 +38,10 @@ const commands = [
         required: false
       }
     ]
+  },
+  {
+    name: 'undo',
+    description: 'Reverse the most recent guild cash payout (requires @payout)'
   }
 ];
 
@@ -49,7 +51,7 @@ async function registerCommands() {
   const guildId = (process.env.DISCORD_GUILD_ID || process.env.GUILD_ID || '').trim();
 
   if (!appId || !token) {
-    console.error('❌ Missing DISCORD_APPLICATION_ID (or APP_ID) or DISCORD_TOKEN in .env');
+    console.error('Missing DISCORD_APPLICATION_ID (or APP_ID) or DISCORD_TOKEN in .env');
     process.exit(1);
   }
 
@@ -68,11 +70,11 @@ async function registerCommands() {
 
   const data = await res.json();
   if (!res.ok) {
-    console.error('❌ Failed to register commands:', res.status, JSON.stringify(data, null, 2));
+    console.error('Failed to register commands:', res.status, JSON.stringify(data, null, 2));
     process.exit(1);
   }
 
-  console.log(`✅ Registered /payout command (${guildId ? `guild ${guildId}` : 'global'})!`);
+  console.log(`Registered /payout and /undo commands (${guildId ? `guild ${guildId}` : 'global'}).`);
 }
 
 registerCommands();
